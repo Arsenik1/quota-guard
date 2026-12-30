@@ -1,0 +1,40 @@
+name: quota-guard
+version: 0.1.0
+description: "Pauses a chat before its short usage window (such as the 5-hour limit) runs out, and continues it by itself after the reset. On or off per chat."
+author: Salih Karagöllü
+license: MIT
+kind: standalone
+requires_hermes: ">=1.1.1"
+config_schema:
+  default_enabled:
+    type: bool
+    default: false
+    description: "Guard every chat. When false, turn it on per chat with /quota-guard on."
+  subagent_threshold_percent:
+    type: float
+    default: 92.0
+    description: "Percent of the window used at which new subagents are refused."
+  turn_threshold_percent:
+    type: float
+    default: 95.0
+    description: "Percent of the window used at which new turns are paused until the reset."
+  poll_interval_seconds:
+    type: float
+    default: 60.0
+    description: "How long a usage reading is reused before Hermes is asked again."
+  reset_buffer_seconds:
+    type: int
+    default: 60
+    description: "Seconds to wait after the reset before continuing the chat."
+  auto_resume:
+    type: bool
+    default: true
+    description: "Continue a paused chat after the reset. When false the chat only stays paused."
+provides_hooks:
+  - on_session_delete
+  - on_session_end
+  - on_session_open
+  - on_session_reset
+  - pre_api_request
+  - pre_llm_call
+  - pre_tool_call
