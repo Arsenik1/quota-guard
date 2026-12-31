@@ -21,7 +21,7 @@ It is off until you turn it on in a chat. A `/goal` waits with the chat and goes
 Needs Hermes 1.1.1 or newer.
 
 ```sh
-hermes plugins install quota-guard
+hermes plugins install Arsenik1/quota-guard
 hermes plugins enable quota-guard
 hermes config set plugins.entries.quota-guard.allow_gateway_injection true
 ```
