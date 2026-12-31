@@ -20,7 +20,7 @@ REPO = Path(os.environ.get("HERMES_REPO") or Path.home() / ".hermes/hermes-agent
 if not (REPO / "tests/gateway/fixtures/local_recovery_probe.py").is_file():
     pytest.skip("needs a Hermes checkout", allow_module_level=True)
 sys.path.insert(0, str(REPO))
-from tests.gateway.fixtures.local_recovery_probe import child_env, daemon, rpc, websocket  # noqa: E402
+from tests.gateway.fixtures.local_recovery_probe import child_env, daemon, rpc, websocket
 
 PROVIDER = """
 import json, time
@@ -66,20 +66,37 @@ class Model(BaseHTTPRequestHandler):
         now, seen = self.server.gateway.now(), [str(m.get("content")) for m in body["messages"]]
         judge = "strict judge" in seen[0]
         if now.get("limit") and not judge:
-            return self.answer(429, {"error": {"type": "usage_limit_reached", "resets_at": now["reset_at"],
-                                               "message": "The usage limit has been reached"}})
+            return self.answer(
+                429,
+                {
+                    "error": {
+                        "type": "usage_limit_reached",
+                        "resets_at": now["reset_at"],
+                        "message": "The usage limit has been reached",
+                    }
+                },
+            )
         text = "Did some work."
         if judge:
             wait = seen[-1].split("must wait ")
-            text = json.dumps({"verdict": "wait", "wait_for_seconds": int(wait[1].split()[0]), "reason": "limit"}
-                              if len(wait) > 1 else {"verdict": "done", "reason": "finished"})
+            text = json.dumps(
+                {"verdict": "wait", "wait_for_seconds": int(wait[1].split()[0]), "reason": "limit"}
+                if len(wait) > 1
+                else {"verdict": "done", "reason": "finished"}
+            )
         self.server.gateway.seen.append((judge, seen[-1]))
         message = {"role": "assistant", "content": text}
         if body.get("stream"):
             chunk = {"id": "x", "choices": [{"index": 0, "delta": message, "finish_reason": "stop"}]}
             return self.answer(200, f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n", "text/event-stream")
-        self.answer(200, {"id": "x", "choices": [{"index": 0, "message": message, "finish_reason": "stop"}],
-                          "usage": {"prompt_tokens": 9, "completion_tokens": 2, "total_tokens": 11}})
+        self.answer(
+            200,
+            {
+                "id": "x",
+                "choices": [{"index": 0, "message": message, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 9, "completion_tokens": 2, "total_tokens": 11},
+            },
+        )
 
     def answer(self, status, body, kind="application/json"):
         data = (body if isinstance(body, str) else json.dumps(body)).encode()
@@ -98,7 +115,10 @@ class Gateway:
         plugin = self.home / "plugins/quota-guard"
         shutil.copytree(ROOT, plugin, ignore=shutil.ignore_patterns("tests", ".git", "__pycache__", ".*"))
         guard = plugin / "guard.py"
-        source = guard.read_text().replace("MIN_WAIT = 60\n", "MIN_WAIT = 5\n")  # the test cannot wait a minute
+        # The tests cannot wait minutes.
+        source = (
+            guard.read_text().replace("READ_EVERY = 60\n", "READ_EVERY = 0\n").replace("MARGIN = 60\n", "MARGIN = 5\n")
+        )
         hosted = isolation == "host"
         if hosted:  # a fake provider plugin needs the installed runtime there, so only the reading is faked
             source = source.replace("self._services.models.account_usage(provider)", "_fake_usage(provider)")
@@ -108,27 +128,48 @@ class Gateway:
         if not hosted:
             provider.mkdir()
             (provider / "plugin.yaml").write_text(
-                "name: fake-sub\nversion: 1.0.0\ndescription: test provider\nkind: model-provider\nrequires_env: [FAKE_SUB_API_KEY]\n")
+                "name: fake-sub\nversion: 1.0.0\ndescription: test provider\nkind: model-provider\nrequires_env: [FAKE_SUB_API_KEY]\n"
+            )
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Model)
         self.server.gateway, self.seen = self, []
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         url = f"http://127.0.0.1:{self.server.server_port}/v1"
         if not hosted:
-            (provider / "__init__.py").write_text(f"URL, WORLD = {url!r}, {str(self.world / 'world.json')!r}\n" + PROVIDER)
-        entry = {"settings": {"poll_interval_seconds": 1, "reset_buffer_seconds": 0}, "allow_gateway_injection": allow}
-        (self.home / "config.yaml").write_text(json.dumps({
-            "gateway": {"multiplex_profiles": False},
-            "model": {"provider": "custom", "default": "m", "base_url": url} if hosted
-            else {"provider": "fake-sub", "default": "m"},
-            "auxiliary": {"title_generation": {"enabled": False}, "goal_judge": {"provider": "fake-sub", "model": "m"}},
-            "agent": {"api_max_retries": 1}, "platform_toolsets": {"cli": []},
-            "plugins": {"isolation": isolation, "enabled": ["quota-guard"] if hosted else ["fake-sub", "quota-guard"],
-                        "entries": {"quota-guard": entry}}}))
+            (provider / "__init__.py").write_text(
+                f"URL, WORLD = {url!r}, {str(self.world / 'world.json')!r}\n" + PROVIDER
+            )
+        (self.home / "config.yaml").write_text(
+            json.dumps(
+                {
+                    "gateway": {"multiplex_profiles": False},
+                    "model": {"provider": "custom", "default": "m", "base_url": url}
+                    if hosted
+                    else {"provider": "fake-sub", "default": "m"},
+                    "auxiliary": {
+                        "title_generation": {"enabled": False},
+                        "goal_judge": {"provider": "fake-sub", "model": "m"},
+                    },
+                    "agent": {"api_max_retries": 1},
+                    "platform_toolsets": {"cli": []},
+                    "plugins": {
+                        "isolation": isolation,
+                        "enabled": ["quota-guard"] if hosted else ["fake-sub", "quota-guard"],
+                        "entries": {"quota-guard": {"allow_gateway_injection": allow}},
+                    },
+                }
+            )
+        )
         (self.home / ".env").write_text("FAKE_SUB_API_KEY=not-a-real-key\n")
         self.env = child_env()
-        self.env.update(HOME=str(self.user), USERPROFILE=str(self.user), HERMES_HOME=str(self.home),
-                        PYTHONPATH=str(REPO), PYTHONDONTWRITEBYTECODE="1", PYTHONUNBUFFERED="1",
-                        OPENAI_API_KEY="not-a-real-key")
+        self.env.update(
+            HOME=str(self.user),
+            USERPROFILE=str(self.user),
+            HERMES_HOME=str(self.home),
+            PYTHONPATH=str(REPO),
+            PYTHONDONTWRITEBYTECODE="1",
+            PYTHONUNBUFFERED="1",
+            OPENAI_API_KEY="not-a-real-key",
+        )
         self.set(used=10.0, reset_at=time.time() + 9000)
 
     def now(self):
@@ -147,10 +188,12 @@ class Gateway:
         each of its scenes a client connection of its own."""
         for life in lives:
             with daemon(REPO, self.home, self.env, barrier=False) as (_, desc):
+
                 async def play(life=life, desc=desc):
                     for scene in life if isinstance(life, tuple) else (life,):
                         async with websocket(self.home, desc) as ws:
                             await scene(Chat(ws, self))
+
                 try:
                     asyncio.run(play())
                 except (AssertionError, TimeoutError, KeyError) as exc:
@@ -178,13 +221,10 @@ class Chat:
     async def guard(self, method="status", **params):
         return await self.ask(f"plugin.quota-guard.{method}", session_id=self.gateway.sid, **params)
 
-    async def usage(self, used, resets_in):
-        """The provider now reports this, and the guard has read it."""
-        self.gateway.set(used=used, reset_at=time.time() + resets_in)
-        await self.guard(refresh=True)
-
     async def slash(self, command):
-        return json.dumps(await self.ask("slash.exec", session_id=self.gateway.sid, command=command), ensure_ascii=False)
+        return json.dumps(
+            await self.ask("slash.exec", session_id=self.gateway.sid, command=command), ensure_ascii=False
+        )
 
     async def until(self, check, seconds=25):
         end = time.monotonic() + seconds
@@ -198,10 +238,13 @@ class Chat:
     async def phase(self, wanted):
         async def check():
             return (await self.guard())["phase"] == wanted
+
         await self.until(check)
 
     async def history(self):
-        return json.dumps((await self.ask("session.resume", session_id=self.gateway.sid))["messages"], ensure_ascii=False)
+        return json.dumps(
+            (await self.ask("session.resume", session_id=self.gateway.sid))["messages"], ensure_ascii=False
+        )
 
 
 def paused_on_second(gateway):
@@ -211,11 +254,12 @@ def paused_on_second(gateway):
         await chat.say("first request")
         await chat.until(lambda: gateway.calls() == ["first request"])
         assert (await chat.guard())["enabled"] is True  # Desktop and the slash command mean the same chat
-        await chat.usage(97.0, 6)
+        gateway.set(used=97.0, reset_at=time.time() + 6)
         await chat.say("second request")
         await chat.phase("waiting")
         assert len(gateway.calls()) == 1 and "I am rate-limited" in await chat.history()
         gateway.set(used=2.0, reset_at=time.time() + 9000)
+
     return scene
 
 
@@ -242,8 +286,8 @@ def test_plugin_host_continues_when_the_chat_is_opened_again(tmp_path):
 
     async def scene(chat):
         await paused_on_second(gateway)(chat)
-        await chat.phase("detached")
-        assert "Open this chat again" in await chat.slash("quota-guard") and len(gateway.calls()) == 1
+        await chat.phase("refused")
+        assert "open the chat again" in await chat.slash("quota-guard") and len(gateway.calls()) == 1
         await chat.ws.close()
 
     async def reopened(chat):
@@ -258,13 +302,15 @@ def test_goal_waits_and_goes_on(tmp_path):
 
     async def scene(chat):
         await chat.create()
-        await chat.guard("set", enabled=True)
-        await chat.usage(97.0, 40)
+        await chat.guard("toggle", enabled=True)
+        gateway.set(used=97.0, reset_at=time.time() + 40)
         await chat.slash("goal Fix the lint errors")
         await chat.say("Fix the lint errors")
         await chat.phase("waiting")
         await chat.until(lambda: len(gateway.calls(judge=True)) == 1)
-        assert "parked" in (await chat.slash("goal status")).lower() or "wait" in (await chat.slash("goal status")).lower()
+        assert (
+            "parked" in (await chat.slash("goal status")).lower() or "wait" in (await chat.slash("goal status")).lower()
+        )
         await asyncio.sleep(3)
         assert not gateway.calls() and len(gateway.calls(judge=True)) == 1  # nothing spins while paused
         gateway.set(used=1.0, reset_at=time.time() + 9000)
@@ -273,6 +319,7 @@ def test_goal_waits_and_goes_on(tmp_path):
 
         async def achieved():
             return "done" in (await chat.slash("goal status")).lower() or "achieved" in await chat.history()
+
         await chat.until(achieved)
 
     gateway.run(scene)
@@ -283,13 +330,14 @@ def test_restart_while_paused(tmp_path):
 
     async def before(chat):
         await chat.create()
-        await chat.guard("set", enabled=True)
-        await chat.usage(97.0, 45)
+        await chat.guard("toggle", enabled=True)
+        gateway.set(used=97.0, reset_at=time.time() + 45)
         await chat.say("typed before the restart")
         await chat.phase("waiting")
 
         async def answered():
             return "I am rate-limited" in await chat.history()
+
         await chat.until(answered)
         await asyncio.sleep(1)  # Hermes locks a chat whose turn was cut off by a kill
 
@@ -307,7 +355,7 @@ def test_limit_in_the_middle_of_work(tmp_path):
 
     async def scene(chat):
         await chat.create()
-        await chat.guard("set", enabled=True)
+        await chat.guard("toggle", enabled=True)
         gateway.set(limit=True, used=60.0, reset_at=time.time() + 8)
         await chat.say("long job")
         await chat.phase("waiting")
@@ -322,13 +370,34 @@ def test_without_permission_it_says_how_to_allow_it(tmp_path):
 
     async def scene(chat):
         await chat.create()
-        await chat.guard("set", enabled=True)
-        await chat.usage(97.0, 5)
+        await chat.guard("toggle", enabled=True)
+        gateway.set(used=97.0, reset_at=time.time() + 5)
         await chat.say("work")
         await chat.phase("waiting")
         gateway.set(used=2.0, reset_at=time.time() + 9000)
         await chat.phase("refused")
         assert "allow_gateway_injection true" in await chat.slash("quota-guard")
         assert not gateway.calls()
+
+    gateway.run(scene)
+
+
+def test_a_new_conversation_does_not_get_the_held_message(tmp_path):
+    gateway = Gateway(tmp_path)
+
+    async def scene(chat):
+        await chat.create()
+        await chat.guard("toggle", enabled=True)
+        gateway.set(used=97.0, reset_at=time.time() + 15)
+        await chat.say("belongs to the old conversation")
+        await chat.phase("waiting")
+        view = await chat.ask("session.resume", session_id=gateway.sid)
+        await chat.ask(
+            "session.detach", session_id=gateway.sid, subscription_id=view["subscription_id"], end_reason="new_session"
+        )  # what `/new` does in the CLI and the TUI
+        await chat.phase("")
+        gateway.set(used=2.0, reset_at=time.time() + 9000)
+        await asyncio.sleep(22)
+        assert not gateway.calls() and (await chat.guard())["enabled"] is True
 
     gateway.run(scene)

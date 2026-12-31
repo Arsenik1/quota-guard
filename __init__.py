@@ -2,101 +2,85 @@
 
 from collections.abc import Mapping
 
-from hermes_sdk import CommandContext, HookContext, Plugin, model, session, tool, turn
+from hermes_sdk import CommandContext, HookContext, Plugin, SetupContext, model, session, tool, turn
 from hermes_sdk.commands import RpcContext
 from hermes_sdk.hooks import (
+    AddContext,
     ApiSending,
+    BlockTurn,
     SessionOpened,
     SessionReset,
     SessionsDeleted,
     ToolBlock,
     ToolProposed,
-    TurnAction,
     TurnEnded,
     TurnInput,
 )
-from hermes_sdk.services import Services, SetupContext
 
-from .guard import Guard, parse_limits
+from .guard import Guard
 
 plugin = Plugin()
-_guards: dict[int, Guard] = {}
-
-
-def _guard(services: Services) -> Guard:
-    """The guard of the profile a call serves: one gateway can run this plugin for several profiles."""
-    return _guards[id(services)]
+_guard: Guard  # set by `setup`. Hermes imports this module once per profile
 
 
 @plugin.setup
-def setup(ctx: SetupContext):
-    key = id(ctx.services)
-    _guards[key] = Guard(ctx.services, ctx.spawn)
-    return lambda: _guards.pop(key, None)
+def setup(ctx: SetupContext) -> None:
+    global _guard
+    _guard = Guard(ctx.services, ctx.spawn)
 
 
 @plugin.on(turn.before_start)
-def before_turn(ctx: HookContext, event: TurnInput) -> TurnAction | None:
-    return _guard(ctx.services).before_turn(ctx, event)
+def before_turn(ctx: HookContext, event: TurnInput) -> BlockTurn | AddContext | None:
+    return _guard.before_turn(ctx, event)
 
 
 @plugin.on(turn.end)
 def turn_ended(ctx: HookContext, event: TurnEnded) -> None:
-    _guard(ctx.services).turn_ended(ctx, event)
+    _guard.turn_ended(ctx, event)
 
 
 @plugin.on(tool.before_call)
 def before_tool(ctx: HookContext, event: ToolProposed) -> ToolBlock | None:
-    return _guard(ctx.services).before_tool(ctx, event)
+    return _guard.before_tool(ctx, event)
 
 
 @plugin.on(model.request.started)
 def request_started(ctx: HookContext, event: ApiSending) -> None:
-    _guard(ctx.services).request_started(ctx, event.provider, event.model or "", event.session_id)
+    _guard.request_started(ctx, event)
 
 
 @plugin.on(session.opened)
 def session_opened(ctx: HookContext, event: SessionOpened) -> None:
-    _guard(ctx.services).opened(ctx, event.session_id)
+    _guard.opened(ctx, event.session_id)
 
 
 @plugin.on(session.reset)
 def session_reset(ctx: HookContext, event: SessionReset) -> None:
-    _guard(ctx.services).dropped(event.old_session_id or event.session_id, ctx.session.key)
+    _guard.reset(event.old_session_id or event.session_id, ctx.session.key)
 
 
 @plugin.on(session.deleted)
 def sessions_deleted(ctx: HookContext, event: SessionsDeleted) -> None:
-    for session_id in {event.session_id, *(event.deleted_ids or ())}:
-        _guard(ctx.services).dropped(session_id, "", forget=True)
+    for session_id in event.deleted_ids or [event.session_id]:
+        _guard.deleted(session_id)
 
 
-@plugin.command("quota-guard", "Pause this chat before its usage limit and continue it after the reset",
-                args_hint="[on|off|status|threshold <subagent%> <turn%>|refresh]", busy_policy="dispatch")
+@plugin.command(
+    "quota-guard",
+    "Pause this chat before its usage limit and continue it after the reset",
+    args_hint="[on|off|status|threshold <subagent%> <turn%>]",
+    busy_policy="dispatch",
+)
 def command(ctx: CommandContext, raw_args: str) -> str:
-    return _guard(ctx.services).command(ctx, raw_args)
+    return _guard.command(ctx, raw_args)
 
 
 @plugin.rpc("status")
 def status(ctx: RpcContext, params: Mapping[str, object]) -> dict[str, object]:
-    guard = _guard(ctx.services)
-    return guard.status(guard._chat(ctx.session_id), model=str(params.get("model") or ""),
-                        fresh=params.get("refresh") is True)
+    return _guard.status(ctx.session_id)
 
 
-@plugin.rpc("set")
-def configure(ctx: RpcContext, params: Mapping[str, object]) -> dict[str, object]:
-    """`enabled` turns the guard on or off. `limits` is `[subagent, turn]`, or null for the settings' values."""
-    guard = _guard(ctx.services)
-    chat = guard._chat(ctx.session_id)
-    if not chat:
-        raise ValueError("Name a session")
-    if isinstance(params.get("enabled"), bool):
-        guard.set_enabled(chat, params["enabled"] is True)
-    if "limits" in params:
-        given = params["limits"]
-        limits = parse_limits(list(given)) if isinstance(given, (list, tuple)) else None
-        if given is not None and limits is None:
-            raise ValueError("limits must be [subagent, turn], 0 to 100, subagent not above turn")
-        guard.set_limits(chat, limits)
-    return guard.status(chat, model=str(params.get("model") or ""))
+@plugin.rpc("toggle")
+def toggle(ctx: RpcContext, params: Mapping[str, object]) -> dict[str, object]:
+    _guard.set_enabled(_guard.chat(ctx.session_id), params["enabled"] is True)
+    return _guard.status(ctx.session_id)

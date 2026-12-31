@@ -26,8 +26,8 @@ hermes plugins enable quota-guard
 hermes config set plugins.entries.quota-guard.allow_gateway_injection true
 ```
 
-The last line lets the plugin send the message that continues a chat. Without it chats are still paused, and
-`/quota-guard` tells you when to go on yourself.
+The last line lets the plugin send the message that continues a chat. Without it chats are still paused, and you go on
+with a message of your own after the reset.
 
 For the status bar chip in Hermes Desktop, turn on Quota Guard's Desktop switch in **Capabilities → Plugins**.
 
@@ -40,7 +40,6 @@ For the status bar chip in Hermes Desktop, turn on Quota Guard's Desktop switch 
 | `/quota-guard on` or `off` | For this chat |
 | `/quota-guard` | Usage, thresholds and what the guard is doing |
 | `/quota-guard threshold 85 90` | This chat's own limits: subagents, then turns. `threshold reset` undoes it |
-| `/quota-guard refresh` | Read the usage again now |
 
 ## Settings
 
@@ -51,9 +50,6 @@ Under `plugins.entries.quota-guard.settings`:
 | `default_enabled` | `false` | Guard every chat unless it is turned off there |
 | `subagent_threshold_percent` | `92` | |
 | `turn_threshold_percent` | `95` | |
-| `poll_interval_seconds` | `60` | How long a usage reading is reused |
-| `reset_buffer_seconds` | `60` | Extra wait after the reset |
-| `auto_resume` | `true` | When `false`, a chat stays paused until you write |
 
 ## Good to know
 
@@ -61,18 +57,18 @@ Under `plugins.entries.quota-guard.settings`:
   are never paused. When usage cannot be read, work goes through.
 - **A turn that is already running is not cut off.** The guard checks when a turn starts.
 - **After a gateway restart,** a local chat continues when you open it, a messaging chat with your next message there.
-  Only the last held message survives the restart.
 - **Attachments of a held message are not sent again.** The chat is told that something is missing.
 - **Goals with a quality gate** (`/goal gate`) can run out of gate retries while the chat is paused and then need
   `/goal resume`. See [hermes-agent#180306](https://github.com/NousResearch/hermes-agent/issues/180306).
 - **With `plugins.isolation: host`** a plugin cannot continue a chat on its own. The chat continues when you open it again.
 - **It stops after five automatic continues in a row** that ran into the limit again.
+- **In an editor connected over ACP,** `/new` during a pause does not drop the held message.
 
 ## What it reads, stores and sends
 
 - Usage comes from Hermes' own account reading. The plugin never sees a credential and makes no request of its own.
-- It stores the on/off choice, thresholds, provider and pause time per chat in Hermes' plugin state. Held messages stay
-  in memory; after a restart the last one is read back from the chat's history.
+- It stores your choices per chat in its Hermes plugin state on this machine. While a chat is paused, that includes the
+  text of the held messages. It is removed when the chat continues or is deleted.
 - It sends one message into the paused chat after the reset. That starts a normal turn on your plan.
 
 ## Development

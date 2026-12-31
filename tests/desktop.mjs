@@ -37,10 +37,19 @@ const server = http.createServer((request, response) => {
     const message = { role: 'assistant', content: 'Done. The parser now handles empty input.' }
     if (body.stream) {
       response.writeHead(200, { 'Content-Type': 'text/event-stream' })
-      response.end(`data: ${JSON.stringify({ id: 'x', choices: [{ index: 0, delta: message, finish_reason: 'stop' }] })}\n\ndata: [DONE]\n\n`)
+      response.end(
+        `data: ${JSON.stringify({ id: 'x', choices: [{ index: 0, delta: message, finish_reason: 'stop' }] })}\n\ndata: [DONE]\n\n`
+      )
     } else {
       response.writeHead(200, { 'Content-Type': 'application/json' })
-      response.end(JSON.stringify({ id: 'x', data: [{ id: 'm' }], choices: [{ index: 0, message, finish_reason: 'stop' }], usage: { prompt_tokens: 1, completion_tokens: 1 } }))
+      response.end(
+        JSON.stringify({
+          id: 'x',
+          data: [{ id: 'm' }],
+          choices: [{ index: 0, message, finish_reason: 'stop' }],
+          usage: { prompt_tokens: 1, completion_tokens: 1 }
+        })
+      )
     }
   })
 })
@@ -56,7 +65,12 @@ fs.cpSync(ROOT, path.join(hermesHome, 'plugins/quota-guard'), {
   filter: source => !/\/(tests|docs|\.git|__pycache__)(\/|$)/.test(source.slice(ROOT.length)),
   recursive: true
 })
-fs.writeFileSync(path.join(provider, 'plugin.yaml'), 'name: fake-sub\nversion: 1.0.0\ndescription: test provider\nkind: model-provider\nrequires_env: [FAKE_SUB_API_KEY]\n')
+const guard = path.join(hermesHome, 'plugins/quota-guard/guard.py')
+fs.writeFileSync(guard, fs.readFileSync(guard, 'utf8').replace('READ_EVERY = 60', 'READ_EVERY = 0')) // no minute to wait
+fs.writeFileSync(
+  path.join(provider, 'plugin.yaml'),
+  'name: fake-sub\nversion: 1.0.0\ndescription: test provider\nkind: model-provider\nrequires_env: [FAKE_SUB_API_KEY]\n'
+)
 fs.writeFileSync(
   path.join(provider, '__init__.py'),
   `import json, time
@@ -73,7 +87,10 @@ register_provider(Profile(name="fake-sub", display_name="Example plan", api_mode
                           env_vars=("FAKE_SUB_API_KEY",), base_url="http://127.0.0.1:${server.address().port}/v1"))
 `
 )
-fs.writeFileSync(path.join(userData, 'window-state.json'), JSON.stringify({ height: 760, isMaximized: false, width: 1180, x: 0, y: 0 }))
+fs.writeFileSync(
+  path.join(userData, 'window-state.json'),
+  JSON.stringify({ height: 760, isMaximized: false, width: 1180, x: 0, y: 0 })
+)
 fs.writeFileSync(path.join(hermesHome, '.env'), 'FAKE_SUB_API_KEY=not-a-real-key\n')
 fs.writeFileSync(
   path.join(hermesHome, 'config.yaml'),
@@ -86,7 +103,6 @@ plugins:
   entries:
     quota-guard:
       allow_gateway_injection: true
-      settings: {poll_interval_seconds: 1}
 `
 )
 seedUiPreferences(hermesHome, DISCOVERY_SPLASHES_SEEN)
@@ -98,14 +114,18 @@ function stopSandboxGateway() {
   const launchctl = (...args) => spawnSync('launchctl', args, { encoding: 'utf8' }).stdout ?? ''
   const domain = `gui/${process.getuid()}`
   for (const label of new Set(launchctl('list').match(/com\.nousresearch\.hermes\.runtime\.\w+/g) ?? [])) {
-    if (/^\s*path = (.*)$/m.exec(launchctl('print', `${domain}/${label}`))?.[1].includes(`/${path.basename(sandbox)}/`)) {
+    if (
+      /^\s*path = (.*)$/m.exec(launchctl('print', `${domain}/${label}`))?.[1].includes(`/${path.basename(sandbox)}/`)
+    ) {
       spawnSync('launchctl', ['bootout', `${domain}/${label}`])
     }
   }
 }
 
 const env = Object.fromEntries(
-  Object.entries(process.env).filter(([key]) => !/^_?HERMES_|(_KEY|_TOKEN|_SECRET|_PASSWORD|_BASE_URL)$|^VIRTUAL_ENV$/.test(key))
+  Object.entries(process.env).filter(
+    ([key]) => !/^_?HERMES_|(_KEY|_TOKEN|_SECRET|_PASSWORD|_BASE_URL)$|^VIRTUAL_ENV$/.test(key)
+  )
 )
 const log = []
 let app
@@ -128,14 +148,18 @@ try {
     },
     executablePath: resolveElectronBinary([DESKTOP, REPO])
   })
-  for (const stream of [app.process().stdout, app.process().stderr]) stream?.on('data', chunk => log.push(String(chunk)))
+  for (const stream of [app.process().stdout, app.process().stderr])
+    stream?.on('data', chunk => log.push(String(chunk)))
   const page = await app.firstWindow()
   // The Desktop half of a package starts off. This is what its switch in Capabilities -> Plugins saves.
   await page.evaluate(() => localStorage.setItem('hermes.desktop.pluginDecisions.v2', '{"quota-guard":true}'))
   await page.reload()
   const errors = []
   page.on('pageerror', error => errors.push(String(error)))
-  page.on('console', message => message.type() === 'error' && /quota-guard/i.test(message.text()) && errors.push(message.text()))
+  page.on(
+    'console',
+    message => message.type() === 'error' && /quota-guard/i.test(message.text()) && errors.push(message.text())
+  )
 
   const input = page.locator('[data-slot="composer-root"] [contenteditable="true"]').first()
   const chip = page.getByRole('button', { name: /^Quota Guard:/ })
@@ -159,7 +183,6 @@ try {
   await page.keyboard.press('Escape')
 
   report(96, 90)
-  await page.waitForTimeout(1200)
   const before = prompts.length
   await send('Now add tests for it')
   await page.getByText('Paused by Quota Guard').first().waitFor({ timeout: 30_000 })
@@ -169,7 +192,10 @@ try {
   assert.deepEqual(errors, [])
   console.log('ok')
 } catch (error) {
-  await app?.windows()[0]?.screenshot({ path: path.join(sandbox, 'failed.png') }).catch(() => {})
+  await app
+    ?.windows()[0]
+    ?.screenshot({ path: path.join(sandbox, 'failed.png') })
+    .catch(() => {})
   console.error(error, log.join('').slice(-3000), `\nsandbox: ${sandbox}`)
   process.exitCode = 1
 } finally {

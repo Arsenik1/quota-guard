@@ -29,17 +29,24 @@ class Models:
     """What the provider reports."""
 
     def __init__(self):
-        self.used, self.reset_at, self.label, self.reads, self.fail = 10.0, time.time() + 3600, "Session", 0, False
+        self.used, self.reset_at, self.reads = 10.0, time.time() + 3600, 0
 
     def route(self):
         return ModelRoute("prov", "model-a")
 
     def account_usage(self, provider):
         self.reads += 1
-        if self.fail:
-            raise OSError("no network")
-        return AccountUsage(provider, provider, time.time(), windows=(
-            UsageWindow(self.label, self.used, self.reset_at), UsageWindow("Weekly", 99.0, time.time() + 90000)))
+        if self.used is None:
+            return None
+        return AccountUsage(
+            provider,
+            provider,
+            time.time(),
+            windows=(
+                UsageWindow("Session", self.used, self.reset_at),
+                UsageWindow("Weekly", 99.0, time.time() + 90000),
+            ),
+        )
 
 
 class Backends:
@@ -50,40 +57,43 @@ class Backends:
         return self.delegation
 
 
-class Sessions:
-    def __init__(self):
-        self.last = {}
-
-    def last_messages(self, ids, *, roles=None):
-        return {i: self.last[roles[0]] for i in ids if roles[0] in self.last}
-
-
 class World:
     """One chat with the plugin loaded."""
 
-    def __init__(self, host, module, services, models, backends, sessions):
+    def __init__(self, host, module, services, models, backends):
         self.host, self.module, self.services = host, module, services
-        self.models, self.backends, self.sessions = models, backends, sessions
-        self.session = services.session
+        self.models, self.backends, self.session = models, backends, services.session
 
     @property
     def guard(self):
-        return next(iter(self.module._guards.values()))
+        return self.module._guard
 
     def turn(self, text="hello", **over):
-        payload = {"session_id": "local-1", "user_message": text, "conversation_history": [], "is_first_turn": False,
-                   "model": "model-a", "platform": "local", **over}
+        payload = {
+            "session_id": "local-1",
+            "user_message": text,
+            "conversation_history": [],
+            "is_first_turn": False,
+            "model": "model-a",
+            "platform": "local",
+            **over,
+        }
         return self.host.fire_hook("pre_llm_call", payload)[0]
 
     def end(self, **over):
-        self.host.fire_hook("on_session_end", {"session_id": "local-1", "turn_id": "t", "model": "model-a",
-                                               "turn_exit_reason": "x", **over})
+        self.host.fire_hook(
+            "on_session_end",
+            {"session_id": "local-1", "turn_id": "t", "model": "model-a", "turn_exit_reason": "x", **over},
+        )
 
     def tool(self, name="delegate_task", **args):
         return self.host.fire_hook("pre_tool_call", {"tool_name": name, "args": args, "session_id": "local-1"})[0]
 
     def run(self, args=""):
         return self.host.run_command("quota-guard", args)
+
+    def open(self):
+        self.host.fire_hook("on_session_open", {"session_id": "local-1", "platform": "desktop", "reason": "resume"})
 
     @property
     def state(self):
@@ -92,7 +102,7 @@ class World:
     def use(self, percent):
         """The provider now reports this much, and nothing is cached."""
         self.models.used = percent
-        self.guard._usage.clear()
+        self.guard._readings.clear()
 
     def due(self):
         """Let the running pause end now."""
@@ -104,11 +114,15 @@ class World:
 @pytest.fixture
 def make():
     def build(settings=None, state=None, key=KEY):
-        module, models, backends, sessions = load(), Models(), Backends(), Sessions()
-        services = FakeServices(settings={"poll_interval_seconds": 1, **(settings or {})}, state=state,
-                                session=FakeSession("local-1", key=key, platform="local"),
-                                models=models, backends=backends, sessions=sessions)
+        module, models, backends = load(), Models(), Backends()
+        services = FakeServices(
+            settings=settings,
+            state=state,
+            models=models,
+            backends=backends,
+            session=FakeSession("local-1", key=key, platform="local"),
+        )
         host = TestHost(module.plugin, services=services, plugin_id="quota-guard")
-        return World(host, module, services, models, backends, sessions)
+        return World(host, module, services, models, backends)
 
     return build

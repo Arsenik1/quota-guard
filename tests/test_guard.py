@@ -1,5 +1,6 @@
 import asyncio
 import time
+from importlib import import_module
 from types import SimpleNamespace
 
 import pytest
@@ -9,7 +10,7 @@ from hermes_sdk.models import AccountUsage, UsageWindow
 
 @pytest.fixture(autouse=True)
 def quick(monkeypatch):
-    """Naps in the waiting task take no time, but still give other tasks their turn."""
+    """The waiting task naps for no time, but still gives other tasks their turn."""
     real = asyncio.sleep
     monkeypatch.setattr(asyncio, "sleep", lambda seconds: real(0.01))
 
@@ -27,6 +28,13 @@ async def until(check, seconds=3.0):
     return False
 
 
+async def paused(world, *messages):
+    world.run("on")
+    world.use(97)
+    for message in messages or ("work",):
+        world.turn(message)
+
+
 def test_off_by_default_and_reads_nothing(make):
     world = make()
     with world.host:
@@ -35,7 +43,7 @@ def test_off_by_default_and_reads_nothing(make):
 
 
 @live
-async def test_pauses_at_the_limit_and_says_so_to_the_goal_judge(make):
+async def test_pauses_at_the_limit_and_tells_the_goal_judge_how_long(make):
     world = make()
     async with world.host:
         world.run("on")
@@ -43,76 +51,69 @@ async def test_pauses_at_the_limit_and_says_so_to_the_goal_judge(make):
         assert world.turn() is None
         world.use(95)
         block = world.turn("fix the bug")
-        assert block["action"] == "block"
-        assert "I am rate-limited and must wait" in block["message"] and "95%" in block["message"]
-        seconds = int(block["message"].split("must wait ")[1].split()[0])
-        assert world.state["pause"]["until"] - time.time() > seconds  # the goal wakes before the message arrives
+        assert block["action"] == "block" and "Session is at 95%" in block["message"]
+        seconds = int(block["message"].split("I am rate-limited and must wait ")[1].split()[0])
+        assert 0 < seconds < world.state["pause"]["until"] - time.time()  # the goal is awake when the chat continues
 
 
 @live
-async def test_continues_once_with_the_held_messages(make):
+async def test_continues_once_with_everything_held(make):
     world = make()
     async with world.host:
-        world.run("on")
-        world.use(97)
-        world.turn("first")
-        world.turn("second")
-        world.turn("second")
+        await paused(world, "first", "second", "second")
         world.use(2)
         world.due()
         assert await until(lambda: world.session.injected)
-        sent, = world.session.injected
+        (sent,) = world.session.injected
         assert sent.endswith("first\n\nsecond") and world.state["pause"]["phase"] == "sent"
-        assert world.turn(sent) is None  # it arrived: the pause is over
-        assert "pause" not in world.state
+        assert world.turn(sent) is None and "pause" not in world.state
         world.end(completed=True)
-        assert "tries" not in world.state
+        assert world.state == {"on": True}
         assert world.turn("next") is None and len(world.session.injected) == 1
 
 
 @live
-async def test_accepted_but_lost_message_keeps_the_pause_and_is_not_sent_twice(make):
+async def test_an_accepted_message_that_never_starts_is_not_sent_again(make):
     world = make()
     async with world.host:
-        world.run("on")
-        world.use(97)
-        world.turn("work")
+        await paused(world)
         world.use(1)
         world.due()
         assert await until(lambda: world.session.injected)
-        world.host.fire_hook("on_session_open", {"session_id": "local-1", "platform": "desktop", "reason": "resume"})
+        world.open()
         await until(lambda: False, 0.1)
-        assert len(world.session.injected) == 1
-        assert "has not started yet" in world.run()
+        assert len(world.session.injected) == 1 and "has not started yet" in world.run()
+
+
+@pytest.mark.parametrize("cause", ["permission", "isolation"])
+def test_a_refused_continue_says_why_and_is_retried_on_open(make, cause):
+    async def scene():
+        world = make()
+        async with world.host:
+            accept = world.session._inject
+            if cause == "permission":
+                world.session._inject = lambda text: False
+                world.host._session = world.session.to_session_service()
+            await paused(world)
+            if cause == "isolation":
+                world.session.key = ""  # the plugin host forgets the chat once the hook has returned
+            world.use(1)
+            world.due()
+            assert await until(lambda: world.state["pause"]["phase"] == "refused")
+            assert not world.session.injected and "allow_gateway_injection" in world.run()
+            world.session._inject, world.session.key = accept, "agent:main:local:dm:local-1"
+            world.host._session = world.session.to_session_service()
+            world.open()
+            assert world.session.injected
+
+    asyncio.run(asyncio.wait_for(scene(), 10))
 
 
 @live
-async def test_refused_continue_explains_the_permission_and_retries_on_open(make):
+async def test_waits_on_while_the_window_is_still_full(make):
     world = make()
     async with world.host:
-        accept, world.session._inject = world.session._inject, lambda text: False
-        world.host._session = world.session.to_session_service()
-        world.run("on")
-        world.use(97)
-        world.turn("work")
-        world.use(1)
-        world.due()
-        assert await until(lambda: world.state["pause"]["phase"] == "refused")
-        assert "allow_gateway_injection" in world.run()
-        world.session._inject = accept
-        world.host._session = world.session.to_session_service()
-        assert await until(lambda: not world.guard._armed)
-        world.host.fire_hook("on_session_open", {"session_id": "local-1", "platform": "desktop", "reason": "resume"})
-        assert await until(lambda: world.session.injected)
-
-
-@live
-async def test_waits_again_while_usage_is_still_high(make):
-    world = make()
-    async with world.host:
-        world.run("on")
-        world.use(97)
-        world.turn("work")
+        await paused(world)
         world.models.reset_at = time.time() + 9000
         world.due()
         assert await until(lambda: world.state["pause"]["until"] > time.time() + 8000)
@@ -120,15 +121,12 @@ async def test_waits_again_while_usage_is_still_high(make):
 
 
 @live
-async def test_own_message_during_a_pause_that_is_over_brings_the_held_ones_along(make):
+async def test_a_message_after_the_reset_brings_the_held_ones_along(make):
     world = make()
     async with world.host:
-        world.run("on")
-        world.use(97)
-        world.turn("old request")
+        await paused(world, "old request")
         world.use(3)
-        answer = world.turn("new request")
-        assert "old request" in answer["context"] and "pause" not in world.state
+        assert "old request" in world.turn("new request")["context"] and "pause" not in world.state
         await until(lambda: False, 0.1)
         assert not world.session.injected
 
@@ -138,6 +136,9 @@ async def test_limit_in_the_middle_of_a_turn(make):
     world = make()
     async with world.host:
         world.run("on")
+        world.end(failed=True)
+        world.end(failed=True, failure_resets_at=time.time() + 3 * 86400)
+        assert "pause" not in world.state  # a plain error and a weekly limit are left alone
         world.end(failed=True, failure_resets_at=time.time() + 600)
         world.due()
         assert await until(lambda: world.session.injected)
@@ -145,86 +146,85 @@ async def test_limit_in_the_middle_of_a_turn(make):
 
 
 @live
-async def test_weekly_limit_and_plain_errors_are_left_alone(make):
+async def test_stops_after_running_into_the_limit_again_and_again(make):
     world = make()
     async with world.host:
         world.run("on")
-        world.end(failed=True, failure_resets_at=time.time() + 3 * 86400)
-        world.end(failed=True)
-        assert "pause" not in world.state
-
-
-@live
-async def test_stops_after_hitting_the_limit_again_and_again(make):
-    world = make()
-    async with world.host:
-        world.run("on")
-        for round_ in range(world.module.guard.MAX_TRIES):
+        for count in range(1, 6):
             world.end(failed=True, failure_resets_at=time.time() + 600)
             world.due()
-            assert await until(lambda: len(world.session.injected) == round_ + 1)
+            assert await until(lambda: len(world.session.injected) == count)
             assert world.turn(world.session.injected[-1]) is None
         world.end(failed=True, failure_resets_at=time.time() + 600)
         world.due()
         assert await until(lambda: world.state["pause"]["phase"] == "stopped")
-        assert len(world.session.injected) == 5 and "stopped" in world.run()
+        assert len(world.session.injected) == 5 and "5 times in a row" in world.run()
+        world.turn("try again")
+        assert "tries" not in world.state
 
 
-@live
-async def test_off_new_and_auto_resume_false_send_nothing(make):
-    for stop in ("off", "new", "setting"):
-        world = make(settings={"auto_resume": False} if stop == "setting" else None)
+@pytest.mark.parametrize("stop", ["off", "new", "deleted"])
+def test_nothing_is_sent_after(make, stop):
+    async def scene():
+        world = make()
         async with world.host:
-            world.run("on")
-            world.use(97)
-            world.turn("work")
+            await paused(world)
             world.use(1)
             if stop == "off":
                 world.run("off")
             elif stop == "new":
-                world.host.fire_hook("on_session_reset", {"session_id": "local-1", "old_session_id": "local-1",
-                                                          "new_session_id": "x", "platform": "local"})
+                world.host.fire_hook(
+                    "on_session_reset",
+                    {"session_id": "x", "old_session_id": "local-1", "new_session_id": "x", "platform": "local"},
+                )
             else:
-                world.due()
-                assert await until(lambda: world.state["pause"]["phase"] == "ready")
-            await until(lambda: False, 0.1)
+                world.host.fire_hook("on_session_delete", {"session_id": "local-1", "reason": "delete"})
+            await until(lambda: not world.guard._waiting)
             assert not world.session.injected
-            assert stop != "new" or world.state == {"on": True}
+            assert world.state == {"off": {"on": False}, "new": {"on": True}, "deleted": {}}[stop]
+
+    asyncio.run(asyncio.wait_for(scene(), 10))
 
 
 @live
-async def test_after_a_restart_the_wait_starts_on_open_and_finds_the_message(make):
-    pause = {"id": "p", "until": time.time() - 5, "phase": "waiting", "session": "s9", "tries": 0,
-             "route": ["prov", "model-a"]}
-    slot = make().module.guard.Guard._slot("local-1")
+async def test_a_pause_from_before_a_restart_goes_on_when_the_chat_is_opened(make):
+    pause = {
+        "phase": "waiting",
+        "until": time.time() - 5,
+        "provider": "prov",
+        "model": "model-a",
+        "held": ["typed before"],
+    }
+    make()
+    slot = import_module("quota_guard_under_test.guard").slot("local-1")
     world = make(state={slot: {"on": True, "pause": pause}})
-    world.sessions.last = {"user": SimpleNamespace(text="typed before the restart"),
-                           "assistant": SimpleNamespace(text="x **Paused by Quota Guard**: x")}
     async with world.host:
-        world.host.fire_hook("on_session_open", {"session_id": "local-1", "platform": "desktop", "reason": "resume"})
-        assert await until(lambda: world.session.injected)
-        assert world.session.injected[0].endswith("typed before the restart")
+        world.open()
+        assert world.session.injected[0].endswith("typed before")
 
 
 @live
 async def test_goal_prompts_are_held_once_and_never_beside_the_users_words(make):
     world = make()
+    goal = "[Continuing toward your standing goal]\nGoal: x"
     async with world.host:
-        world.run("on")
-        world.use(97)
-        goal = "[Continuing toward your standing goal]\nGoal: x"
-        world.turn(goal)
-        world.turn(goal + " (attempt 2)")
-        assert world.guard._held["local-1"] == [goal]
+        await paused(world, goal, goal + " (attempt 2)")
+        assert world.state["pause"]["held"] == [goal]
+
+
+def test_attachments_are_named_not_kept(make):
+    make()
+    plain = import_module("quota_guard_under_test.guard").plain
+    assert plain([{"type": "text", "text": "look"}, {"type": "image_url"}]).startswith("look\n(An attachment")
+    assert plain(None) == ""
 
 
 def test_unreadable_usage_never_blocks(make):
     world = make()
     with world.host:
         world.run("on")
-        world.models.fail = True
-        world.guard._usage = {}
-        assert world.turn() is None and world.tool() is None
+        world.use(None)
+        assert world.turn() is None and world.tool() is None and "reports no short usage window" in world.run()
 
 
 def test_subagents_are_refused_first_and_by_the_provider_they_use(make):
@@ -235,51 +235,48 @@ def test_subagents_are_refused_first_and_by_the_provider_they_use(make):
         assert world.turn() is None
         assert world.tool(tasks=[])["action"] == "block" and world.tool(action="continue")["action"] == "block"
         assert world.tool(action="list") is None and world.tool("terminal") is None
-        asked = []
-        world.guard.read = lambda provider, model, **_: asked.append((provider, model))
         world.backends.delegation = {"provider": "other", "model": "cheap"}
-        assert world.tool() is None and asked == [("other", "cheap")]
+        assert "of other" in world.tool()["message"]
 
 
-def test_subagents_forks_and_unknown_routes_are_not_paused(make):
+def test_subagents_forks_and_unknown_providers_are_not_paused(make):
     world = make(settings={"default_enabled": True})
     with world.host:
         world.use(99)
-        assert world.turn(model="some-other-model") is None  # provider not known yet
+        assert world.turn(model="some-other-model") is None
         world.session.delegated_child = True
         assert world.turn() is None
         world.session.delegated_child, world.session.fork_origin = False, "background_review"
         assert world.turn() is None
 
 
-def test_provider_comes_from_the_last_request_and_survives_a_restart(make):
+def test_provider_is_the_one_of_the_last_request(make):
     world = make()
     with world.host:
-        world.run("on")
-        world.guard.request_started(SimpleNamespace(session=world.session.to_session_service()), "p2", "m2", "local-1")
-        assert world.guard._route("local-1", "m2") == ("p2", "m2")
-        world.guard._routes.clear()
-        assert world.guard._route("local-1", "m2") == ("p2", "m2")
-        assert world.guard._route("local-1", "model-a") == ("prov", "model-a")
-        assert world.guard._route("local-1", "never-seen") == ("", "never-seen")
+        route = world.guard._route
+        assert route("local-1") == ("prov", "model-a") and route("local-1", "never-seen") == ("", "never-seen")
+        ctx = SimpleNamespace(session=world.session.to_session_service())
+        world.guard.request_started(ctx, SimpleNamespace(session_id="local-1", provider="p2", model="m2"))
+        assert route("local-1") == route("local-1", "m2") == ("p2", "m2")
+        assert route("local-1", "model-a") == ("prov", "model-a")
 
 
 def test_anthropic_one_percent_is_not_a_full_window(make):
     world = make()
     with world.host:
-        world.use(100)
-        assert world.guard.read("anthropic", "claude", fresh=True).used == 1
-        world.use(60)
-        assert world.guard.read("anthropic", "claude", fresh=True).used == 60
-        world.use(100)
-        assert world.guard.read("anthropic", "claude", fresh=True).used == 100
+
+        def read(used, provider="anthropic"):
+            world.models.used = used
+            return world.guard._read(provider, "claude", fresh=True).used
+
+        assert [read(100), read(60), read(100), read(100)] == [1, 60, 100, 100]
         world.models.reset_at += 18000  # a new window begins
-        assert world.guard.read("anthropic", "claude", fresh=True).used == 1
-        assert world.guard.read("openai-codex", "gpt", fresh=True).used == 100
+        assert read(100) == 1 and read(100, "openai-codex") == 100
 
 
-def test_window_choice():
-    from quota_guard_under_test.usage import short_window
+def test_window_choice(make):
+    make()
+    short_window = import_module("quota_guard_under_test.usage").short_window
 
     def pick(model, *rows):
         reading = short_window(AccountUsage("p", "p", 0, windows=tuple(UsageWindow(*row) for row in rows)), model)
@@ -298,16 +295,13 @@ def test_window_choice():
 def test_command_and_rpc(make):
     world = make()
     with world.host:
-        assert "is off" in world.run() and "is on" in world.run("on")
-        assert "stop at 80%" in world.run("threshold 80 85%")
-        for wrong in ("threshold 95 90", "threshold a b", "threshold 5"):
-            assert "Use `/quota-guard threshold" in world.run(wrong)
+        assert "is off" in world.run() and "is on" in world.run("ON") and "is on" in world.run("status")
+        assert "stop at 80%, new turns pause at 85%" in world.run("threshold 80 85%")
+        for wrong in ("threshold 95 90", "threshold a b", "threshold 5", "help"):
+            assert world.run(wrong).startswith("Quota Guard pauses")
         assert "stop at 92%" in world.run("threshold reset")
-        assert world.run("help").startswith("**/quota-guard**")
-        rpc = {item.name: item.callback for item in world.module.plugin.extensions if hasattr(item, "callback")}
-        call = SimpleNamespace(session_id="local-1", services=world.services.to_services())
-        assert rpc["status"](call, {})["enabled"] is True
-        changed = rpc["set"](call, {"enabled": False, "limits": [50, 60]})
-        assert (changed["enabled"], changed["turn_threshold"]) == (False, 60)
-        with pytest.raises(ValueError):
-            rpc["set"](call, {"limits": [60, 50]})
+        rpc = {item.name: item.callback for item in world.module.plugin.extensions}
+        call = SimpleNamespace(session_id="local-1")
+        assert (
+            rpc["status"](call, {})["enabled"] is True and rpc["toggle"](call, {"enabled": False})["enabled"] is False
+        )
